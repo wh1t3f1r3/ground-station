@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from hardware import uhdprobe
 from workers import uhdworker
@@ -184,18 +185,35 @@ def test_native_worker_applies_explicit_controls_and_publishes_actual_settings(m
     assert readbacks[-1]["time_source"] == "internal"
 
 
-def _run_streaming_worker(monkeypatch, receive, stopped, queue_factory=queue.Queue):
-    """Run the worker against a minimal fake USRP; returns (fft queue, demod queue, messages)."""
+def _run_streaming_worker(
+    monkeypatch,
+    receive,
+    stopped,
+    queue_factory=queue.Queue,
+    configs=None,
+    set_rx_freq=None,
+    events=None,
+    reported_rate=15e3,
+):
+    """Run the worker against a minimal fake USRP; returns (fft queue, demod queue, messages).
+
+    `configs` lets a test feed updates while streaming, `set_rx_freq` replaces the
+    tuner, and `events` records stream commands and sleeps in the order they happen.
+    """
+    events = [] if events is None else events
+    issue_stream_cmd = Mock(side_effect=lambda command: events.append(command.mode))
     receiver = SimpleNamespace(
         get_pp_string=lambda: "B210",
-        get_rx_stream=lambda _args: SimpleNamespace(recv=receive, issue_stream_cmd=Mock()),
+        get_rx_stream=lambda _args: SimpleNamespace(
+            recv=receive, issue_stream_cmd=issue_stream_cmd
+        ),
         set_rx_antenna=Mock(),
         set_rx_gain=Mock(),
-        set_rx_freq=Mock(),
+        set_rx_freq=set_rx_freq or Mock(),
         set_rx_rate=Mock(),
         set_rx_dc_offset=Mock(),
         set_rx_bandwidth=Mock(),
-        get_rx_rate=lambda _channel: 15e3,
+        get_rx_rate=lambda _channel: reported_rate,
         get_rx_freq=lambda _channel: 100e6,
         get_rx_gain=lambda _channel: 10,
         get_rx_antenna=lambda _channel: "RX2",
@@ -222,8 +240,9 @@ def _run_streaming_worker(monkeypatch, receive, stopped, queue_factory=queue.Que
         ),
     )
     monkeypatch.setattr(uhdworker, "uhd", fake_uhd)
-    monkeypatch.setattr(uhdworker.time, "sleep", lambda _seconds: None)
-    configs, messages = queue.Queue(), queue.Queue()
+    monkeypatch.setattr(uhdworker.time, "sleep", lambda seconds: events.append(f"sleep {seconds}"))
+    configs = queue.Queue() if configs is None else configs
+    messages = queue.Queue()
     fft_queue, demod_queue = queue_factory(), queue_factory()
     # 15 kS/s with a 1024-point FFT gives 1024-sample chunks.
     configs.put({"sdr_id": "radio", "sample_rate": 15e3, "center_freq": 100e6, "fft_size": 1024})
@@ -302,3 +321,149 @@ def test_worker_queues_a_chunk_as_the_last_step_before_the_next_read(monkeypatch
         "queue",
         "queue",
     ]
+
+
+@pytest.mark.parametrize(
+    "update, tuned_hz, chunk_field, chunk_value",
+    [
+        ({"center_freq": 200e6}, 200e6, "center_freq", 200e6),
+        ({"offset_freq": 5e3}, 100e6 + 5e3, "offset_freq_hz", 5e3),
+        ({"ppm_error": 2}, 100e6 * (1 + 2e-6), "center_freq", 100e6 * (1 + 2e-6)),
+    ],
+)
+def test_failed_retune_resumes_the_stream_and_is_retried_when_sent_again(
+    monkeypatch, update, tuned_hz, chunk_field, chunk_value
+):
+    stopped = threading.Event()
+    configs, events, tune_requests = queue.Queue(), [], []
+    reads = 0
+
+    def tune(frequency, _channel):
+        tune_requests.append(frequency)
+        # The first retune is refused by the device; the startup tune and the retry work.
+        if len(tune_requests) == 2:
+            raise RuntimeError("tune refused")
+
+    def receive(buffer, _metadata, _timeout):
+        nonlocal reads
+        reads += 1
+        if reads <= 2:
+            # The same request twice: refused before read 2, retried before read 3.
+            configs.put(dict(update))
+        elif reads == 4:
+            stopped.set()
+        buffer[:] = 0
+        return buffer.shape[-1]
+
+    _fft_queue, demod_queue, messages = _run_streaming_worker(
+        monkeypatch, receive, stopped, configs=configs, set_rx_freq=tune, events=events
+    )
+
+    assert tune_requests == [100e6, pytest.approx(tuned_hz), pytest.approx(tuned_hz)]
+    # Every pause is followed by a restart, including the one around the refused
+    # tune; the final stop is the shutdown.
+    commands = [event for event in events if event in ("start", "stop")]
+    assert commands == ["start", "stop", "start", "stop", "start", "stop"]
+    assert [item["type"] for item in messages.queue].count("config-failed") == 1
+    # Chunks keep the old tuning after the refusal and carry the new one after the retry.
+    values = [item[chunk_field] for item in demod_queue.queue]
+    assert values[1] != pytest.approx(chunk_value)
+    assert values[-1] == pytest.approx(chunk_value)
+    assert reads == 4
+
+
+def test_shutdown_stops_the_stream_before_waiting_for_the_parent(monkeypatch):
+    stopped = threading.Event()
+    events = []
+
+    def receive(buffer, _metadata, _timeout):
+        stopped.set()
+        buffer[:] = 0
+        return buffer.shape[-1]
+
+    _run_streaming_worker(monkeypatch, receive, stopped, events=events)
+
+    # The device must not keep streaming, unread, through the one-second pause.
+    assert events.index("stop") < events.index("sleep 1")
+
+
+@pytest.mark.parametrize(
+    "gap_mode, expected",
+    [
+        # (length, start index, first sample's device position, flagged, lost) per chunk
+        ("off", [(1024, 0, 0, False, None), (1024, 1024, 1274, False, None)]),
+        ("index", [(1024, 0, 0, True, 250), (1024, 1274, 1274, False, None)]),
+        ("split", [(600, 0, 0, False, None), (1024, 850, 850, True, 250)]),
+    ],
+)
+def test_overflow_gap_reporting_modes(monkeypatch, gap_mode, expected):
+    monkeypatch.setenv("GS_UHD_GAP_MODE", gap_mode)
+    stopped = threading.Event()
+    rate = 15e3
+    # 600 samples, an overflow that drops 250, then an unbroken stream from 850.
+    script = iter([("read", 0, 600), ("overflow",)])
+    position = 850
+    delivered = 0
+
+    def receive(buffer, metadata, _timeout):
+        nonlocal position, delivered
+        step = next(script, None)
+        if step == ("overflow",):
+            metadata.error_code = 1
+            metadata.strerror = lambda: "overflow"
+            return 0
+        start, count = (step[1], step[2]) if step else (position, buffer.shape[-1])
+        count = min(count, buffer.shape[-1])
+        if step is None:
+            position += count
+        metadata.has_time_spec = True
+        metadata.time_spec = SimpleNamespace(
+            get_full_secs=lambda: int(start // rate), get_frac_secs=lambda: (start % rate) / rate
+        )
+        buffer[0, :count] = np.arange(start, start + count)
+        delivered += count
+        if delivered >= 600 + 424 + 1024:
+            stopped.set()
+        return count
+
+    _fft_queue, demod_queue, messages = _run_streaming_worker(monkeypatch, receive, stopped)
+
+    chunks = list(demod_queue.queue)[: len(expected)]
+    summary = [
+        (
+            len(item["samples"]),
+            item["stream_start_sample"],
+            int(item["samples"][0].real),
+            item.get("stream_discontinuity", False),
+            item.get("stream_lost_samples"),
+        )
+        for item in chunks
+    ]
+    assert summary == expected
+    if gap_mode == "index":
+        # The chunk with the hole holds the samples on both sides of it.
+        assert int(chunks[0]["samples"][600].real) == 850
+
+
+def test_unrelated_update_does_not_restart_the_stream_when_the_device_rounds_the_rate(monkeypatch):
+    stopped = threading.Event()
+    configs, events = queue.Queue(), []
+    reads = 0
+
+    def receive(buffer, _metadata, _timeout):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            configs.put({"gain": 20})
+        elif reads == 3:
+            stopped.set()
+        buffer[:] = 0
+        return buffer.shape[-1]
+
+    # The device reports a slightly different rate from the 15 kS/s that was requested.
+    _run_streaming_worker(
+        monkeypatch, receive, stopped, configs=configs, events=events, reported_rate=14999.5
+    )
+
+    # One start at the beginning and one stop at shutdown: the gain change left the stream alone.
+    assert [event for event in events if event in ("start", "stop")] == ["start", "stop"]
