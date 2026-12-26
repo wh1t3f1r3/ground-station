@@ -1145,7 +1145,10 @@ class RotatorHandler:
                     min(new_el, self.tracker.elevation_limits[1]),
                 )
 
-                await self._issue_rotator_command(self._to_command_azimuth(new_az), new_el)
+                # The reading and the limits are already in the mount's own azimuth
+                # range. Normalizing the clamped value as a compass bearing would
+                # turn 360 into 0 and -180 into 180, the far end of the travel.
+                await self._issue_rotator_command(float(new_az), new_el)
             else:
                 self._reset_slew_state()
                 self.tracker.rotator_data["stopped"] = True

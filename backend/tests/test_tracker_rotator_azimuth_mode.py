@@ -113,6 +113,76 @@ async def test_manual_command_moves_to_the_exact_requested_position():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "azimuth_mode, limits, start_az, nudge, expected_az",
+    [
+        # At each end of the travel a nudge stops at the limit.
+        ("0_360", (0, 360), 359.0, 2, 360.0),
+        ("0_360", (0, 360), 1.0, -2, 0.0),
+        ("-180_180", (-180, 180), 179.0, 2, 180.0),
+        ("-180_180", (-180, 180), -179.0, -2, -180.0),
+        ("0_450", (0, 450), 449.0, 2, 450.0),
+        ("0_450", (0, 450), 1.0, -2, 0.0),
+        # Several taps in one tracker cycle stop there too.
+        ("0_360", (0, 360), 357.0, 6, 360.0),
+        ("-180_180", (-180, 180), -177.0, -6, -180.0),
+        # Limits inside the mode's range.
+        ("0_360", (10, 350), 349.0, 2, 350.0),
+        ("-180_180", (-170, 170), -169.0, -2, -170.0),
+        # Away from the limits a nudge is two degrees in the mount's own range.
+        ("0_360", (0, 360), 100.0, 2, 102.0),
+        ("-180_180", (-180, 180), -100.0, -2, -102.0),
+        ("-180_180", (-180, 180), 1.0, -2, -1.0),
+        ("0_450", (0, 450), 359.0, 2, 361.0),
+    ],
+)
+async def test_nudge_stops_at_the_azimuth_limit_in_every_mode(
+    azimuth_mode, limits, start_az, nudge, expected_az
+):
+    tracker = _DummyTracker(azimuth_mode)
+    tracker.current_rotator_state = "stopped"
+    tracker.azimuth_limits = limits
+    tracker.rotator_data.update(az=start_az, el=10.0)
+    tracker.nudge_offset = {"az": nudge, "el": 0}
+    handler = RotatorHandler(tracker)
+    sent = []
+
+    async def _capture_issue(target_az, target_el):
+        sent.append((target_az, target_el))
+
+    handler._issue_rotator_command = _capture_issue
+
+    await handler.control_rotator_position((0.0, 0.0))
+
+    # The far end of the travel (0 for 360, 180 for -180) is a full turn away.
+    assert sent == [(expected_az, 10.0)]
+    assert isinstance(sent[0][0], float)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start_el, nudge, expected_el",
+    [(89.0, 2, 90.0), (1.0, -2, 0.0), (45.0, 2, 47.0), (45.0, -2, 43.0)],
+)
+async def test_nudge_stops_at_the_elevation_limit(start_el, nudge, expected_el):
+    tracker = _DummyTracker("0_360")
+    tracker.current_rotator_state = "stopped"
+    tracker.rotator_data.update(az=120.0, el=start_el)
+    tracker.nudge_offset = {"az": 0, "el": nudge}
+    handler = RotatorHandler(tracker)
+    sent = []
+
+    async def _capture_issue(target_az, target_el):
+        sent.append((target_az, target_el))
+
+    handler._issue_rotator_command = _capture_issue
+
+    await handler.control_rotator_position((0.0, 0.0))
+
+    assert sent == [(120.0, expected_el)]
+
+
+@pytest.mark.asyncio
 async def test_manual_stop_cancels_a_queued_replacement_target_before_stopping():
     tracker = _DummyTracker("0_360")
     tracker.current_rotator_state = "stopped"
