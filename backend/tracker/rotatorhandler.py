@@ -41,6 +41,9 @@ class RotatorHandler:
     # window (or a prediction temporarily fails), retry at a bounded cadence rather
     # than once per tracker tick.
     OVERLAP_PLAN_RETRY_SECONDS = 300.0
+    # The first forecast looks for a pass. Only when it ends inside that pass does the
+    # second one follow the pass to LOS.
+    OVERLAP_PLAN_FORECAST_HOURS = (1.0, 24.0)
 
     def __init__(self, tracker):
         """
@@ -241,20 +244,36 @@ class RotatorHandler:
 
         try:
             pass_start = float(pass_data["start_azimuth"])
+            pass_peak = float(pass_data["peak_azimuth"])
             pass_end = float(pass_data["end_azimuth"])
         except (KeyError, TypeError, ValueError):
             return
 
         # A decreasing north crossing needs the +360 lane before the pass reaches
         # north. Increasing crossings naturally enter that lane from 360 degrees.
-        crossing_delta = self._angular_distance_deg(pass_start, pass_end)
-        moves_toward_decreasing_north = (
-            bool(pass_data.get("crosses_north"))
-            and ((pass_end - pass_start + 540.0) % 360.0 - 180.0) < -0.5
-            and crossing_delta > 0.5
-        )
+        # The azimuth is followed over the peak: an overhead pass can turn by more than
+        # 180 degrees, and its end points alone then read as the opposite direction.
+        peak_on_low_lane = pass_start + (pass_peak - pass_start + 540.0) % 360.0 - 180.0
+        end_on_low_lane = peak_on_low_lane + (pass_end - pass_peak + 540.0) % 360.0 - 180.0
+        moves_toward_decreasing_north = min(peak_on_low_lane, end_on_low_lane) < 0.0
         if moves_toward_decreasing_north:
             state["overlap_lane"] = 1
+
+    def _forecast_overlap_pass(self, satellite, location):
+        """The current or next pass, followed to LOS when the first forecast cuts it off."""
+        planned_pass = None
+        for hours in self.OVERLAP_PLAN_FORECAST_HOURS:
+            result = calculate_next_events(
+                satellite_data=satellite,
+                home_location={"lat": float(location["lat"]), "lon": float(location["lon"])},
+                hours=hours,
+                above_el=0,
+            )
+            events = result.get("data") if result.get("success") else []
+            planned_pass = self._find_current_or_upcoming_pass(events or [])
+            if planned_pass is None or not planned_pass.get("estimated_end"):
+                break
+        return planned_pass
 
     def plan_overlap_lane(self, satellite, location, skypoint):
         """Build one 0_450 lane plan per tracked satellite pass.
@@ -302,14 +321,7 @@ class RotatorHandler:
         state["overlap_lane"] = None
 
         try:
-            result = calculate_next_events(
-                satellite_data=satellite,
-                home_location={"lat": float(location["lat"]), "lon": float(location["lon"])},
-                hours=1.0,
-                above_el=0,
-            )
-            events = result.get("data") if result.get("success") else []
-            planned_pass = self._find_current_or_upcoming_pass(events or [])
+            planned_pass = self._forecast_overlap_pass(satellite, location)
             if planned_pass is None:
                 return
 
@@ -321,7 +333,13 @@ class RotatorHandler:
             # a new plan for the next pass without repeatedly propagating this one.
             state["overlap_plan_pass_end"] = planned_pass_end.timestamp()
             state["overlap_plan_retry_at"] = 0.0
-            self._plan_overlap_lane_for_pass(planned_pass, skypoint[0], skypoint[1])
+            # Before AOS the satellite is below the horizon, anywhere around the
+            # compass. The mount meets it where the pass rises, so that bearing
+            # decides the lane. A pass already in progress keeps the live sample.
+            planned_pass_start = self._parse_event_time(planned_pass.get("event_start"))
+            upcoming = planned_pass_start > datetime.now(timezone.utc)
+            bearing = planned_pass["start_azimuth"] if upcoming else skypoint[0]
+            self._plan_overlap_lane_for_pass(planned_pass, bearing, skypoint[1])
             state["overlap_plan_lane"] = state.get("overlap_lane")
         except Exception as error:
             # Prediction must never block normal low-lane tracking when ephemeris
