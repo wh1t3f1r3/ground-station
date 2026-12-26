@@ -42,6 +42,55 @@ async def test_nudge_rotator_reaches_an_existing_tracker(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cmd", ["nudge_clockwise", "nudge_counter_clockwise", "nudge_up", "nudge_down"]
+)
+async def test_nudge_rotator_forwards_each_nudge_command(monkeypatch, cmd):
+    manager = SimpleNamespace(send_command=Mock())
+    monkeypatch.setattr(hardware, "get_existing_tracker_manager", lambda tracker_id: manager)
+
+    reply = await hardware.nudge_rotator(
+        None, {"cmd": cmd, "tracker_id": "target-1"}, logger, "sid"
+    )
+
+    assert reply == {"success": True, "data": None}
+    manager.send_command.assert_called_once_with(cmd, data=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cmd",
+    ["stop", "stop_rotator", "move_to_position", "set_tracking_state", "nudge", "NUDGE_UP"],
+)
+async def test_nudge_rotator_refuses_every_other_command(monkeypatch, cmd):
+    manager = SimpleNamespace(send_command=Mock())
+    monkeypatch.setattr(hardware, "get_existing_tracker_manager", lambda tracker_id: manager)
+
+    reply = await hardware.nudge_rotator(
+        None, {"cmd": cmd, "tracker_id": "target-1"}, logger, "sid"
+    )
+
+    # "stop" is the tracker process's own exit command. None of these may reach it.
+    assert reply["success"] is False
+    assert reply["error"] == "invalid_rotator_command"
+    manager.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cmd", [None, "", 7, ["stop"], {"cmd": "nudge_up"}])
+async def test_nudge_rotator_requires_a_command_name(monkeypatch, cmd):
+    manager = SimpleNamespace(send_command=Mock())
+    monkeypatch.setattr(hardware, "get_existing_tracker_manager", lambda tracker_id: manager)
+
+    reply = await hardware.nudge_rotator(
+        None, {"cmd": cmd, "tracker_id": "target-1"}, logger, "sid"
+    )
+
+    assert reply == {"success": False, "error": "A rotator command is required", "data": None}
+    manager.send_command.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("known", [set(), {"target-1"}, {"target-2"}])
 async def test_swap_requires_two_existing_trackers(monkeypatch, known):
     manager = SimpleNamespace(get_tracking_state=AsyncMock(return_value={}))

@@ -57,6 +57,17 @@ logger = logging.getLogger("hardware-handler")
 
 TRACKER_NOT_AVAILABLE_MESSAGE = "The selected tracker is not available"
 
+# The nudge request passes its command name on to the tracker process. Only
+# these may travel that way: the tracker's own names include its exit command.
+NUDGE_COMMANDS = frozenset(
+    {
+        TrackerCommands.NUDGE_CLOCKWISE,
+        TrackerCommands.NUDGE_COUNTER_CLOCKWISE,
+        TrackerCommands.NUDGE_UP,
+        TrackerCommands.NUDGE_DOWN,
+    }
+)
+
 # Eleven USB factories finish within the former 35s scan budget even if each
 # stalls. Separate processes also bound hangs while opening a discovered radio.
 LOCAL_SOAPY_DRIVER_TIMEOUT = 8.0
@@ -632,6 +643,13 @@ async def nudge_rotator(sio: Any, data: Optional[Dict], logger: Any, sid: str) -
     cmd = data.get("cmd", None) if data else None
     if not isinstance(cmd, str) or not cmd:
         return {"success": False, "error": "A rotator command is required", "data": None}
+    if cmd not in NUDGE_COMMANDS:
+        return {
+            "success": False,
+            "error": "invalid_rotator_command",
+            "message": "Only nudge commands are accepted",
+            "data": None,
+        }
     try:
         tracker_id = require_tracker_id((data or {}).get("tracker_id"))
     except InvalidTrackerIdError:
