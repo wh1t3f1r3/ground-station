@@ -24,9 +24,15 @@ from gnuradio import filter, gr, lora_sdr  # noqa: E402
 from common.iqsamples import require_complex64  # noqa: E402
 from common.meshstorage import MeshStorage  # noqa: E402
 from demodulators.basedecoderprocess import BaseDecoderProcess  # noqa: E402
-from demodulators.decoderspec import DecoderCapabilities, Parameter, ValueLabel  # noqa: E402
+from demodulators.decoderspec import (  # noqa: E402
+    DecoderCapabilities,
+    Parameter,
+    SignalProfile,
+    ValueLabel,
+)
 from demodulators.dsp import Mixer  # noqa: E402
 from demodulators.loraconfig import (  # noqa: E402
+    BANDWIDTHS,
     lora_bandwidth,
     lora_metadata,
     lora_sync_symbols,
@@ -510,7 +516,6 @@ class LoRaDecoder(BaseDecoderProcess):
 
 
 # What the decoder registry needs to know about this decoder.
-BANDWIDTHS = (7800, 10400, 15600, 20800, 31250, 41700, 62500, 125000, 250000, 500000)
 
 PARAMETERS = (
     Parameter(
@@ -653,6 +658,7 @@ def lora_config(satellite: Dict, transmitter: Dict, overrides: Dict) -> DecoderC
 
 DECODER = DecoderCapabilities(
     name="lora",
+    signal_profiles=(SignalProfile("lora"),),
     label="LoRa",
     decoder_class=LoRaDecoder,
     needs_raw_iq=True,

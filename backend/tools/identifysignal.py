@@ -2,15 +2,29 @@
 
 import argparse
 import json
+import math
 from dataclasses import asdict
 from pathlib import Path
 
-from vfos.signalanalysis import MAX_SAMPLES, analyze_signal
+import numpy as np
+from scipy.signal import resample_poly
+
+from vfos.signalanalysis import MAX_SAMPLES, analyze_sequence
 from workers.sigmfplaybackworker import get_bytes_per_sample, parse_iq_samples, read_whole_samples
 
 
-def analyze_recording(meta_path: Path, frequency_hz: float, span_hz: float, start: int = 0):
-    """Read at most one snapshot from a local SigMF pair without crossing a retune or gap."""
+def analyze_recording(
+    meta_path: Path,
+    frequency_hz: float,
+    span_hz: float,
+    start: int = 0,
+    *,
+    vfo_is_carrier: bool = False,
+    snapshots: int = 1,
+):
+    """Stream bounded snapshots from a local SigMF pair up to a retune or gap."""
+    if not 1 <= snapshots <= 5:
+        raise ValueError("Expected one to five snapshots")
     if start < 0 or meta_path.suffix != ".sigmf-meta":
         raise ValueError("Expected a SigMF metadata file and non-negative start sample")
     metadata = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -22,7 +36,13 @@ def analyze_recording(meta_path: Path, frequency_hz: float, span_hz: float, star
         raise ValueError("Expected a supported, single-channel recording starting at sample zero")
 
     centre = None
-    stop = start + MAX_SAMPLES
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError("Invalid recording sample rate")
+    # Read longer narrow-channel captures at high input rates. Bound both
+    # memory and disk reads, even for unreasonable rates in metadata.
+    factor = min(8, max(1, int(rate / 1_000_000))) if span_hz <= 100_000 else 1
+    block_size = MAX_SAMPLES * factor
+    stop = start + block_size * snapshots
     for capture in sorted(metadata["captures"], key=lambda c: int(c.get("core:sample_start") or 0)):
         if capture.get("core:header_bytes"):
             raise ValueError("Capture headers are not supported")
@@ -40,10 +60,38 @@ def analyze_recording(meta_path: Path, frequency_hz: float, span_hz: float, star
             if start < index < stop:
                 stop = index
 
-    with meta_path.with_suffix(".sigmf-data").open("rb") as stream:
+    offset = frequency_hz - centre
+    if not math.isfinite(offset) or abs(offset) + span_hz > rate / 2:
+        raise ValueError("Channel and noise reference must fit in the sampled spectrum")
+    # Keep the selected carrier away from the analyzer's DC removal bin.
+    output_offset = offset if factor == 1 else rate / factor / 4
+
+    def blocks(stream):
         stream.seek(start * stride)
-        data = read_whole_samples(stream, stop - start, stride)
-    return analyze_signal(parse_iq_samples(data, datatype), rate, frequency_hz - centre, span_hz)
+        for index in range(start, stop, block_size):
+            data = read_whole_samples(stream, min(block_size, stop - index), stride)
+            # A partial tail can have insufficient FFT resolution for a
+            # channel that was valid in the first block.
+            if index > start and len(data) < block_size * stride:
+                break
+            samples = parse_iq_samples(data, datatype)
+            if factor > 1 and len(samples):
+                # Remove receiver DC before translation. Mix in chunks to
+                # avoid allocating a full-rate double-precision oscillator.
+                samples = samples - samples.mean()
+                step = 2j * np.pi * (output_offset - offset) / rate
+                for pos in range(0, len(samples), 65536):
+                    chunk = samples[pos : pos + 65536]
+                    chunk *= np.exp(step * np.arange(pos, pos + len(chunk)))
+                samples = resample_poly(samples, 1, factor)
+            yield samples
+            if len(data) < block_size * stride:
+                break
+
+    with meta_path.with_suffix(".sigmf-data").open("rb") as stream:
+        return analyze_sequence(
+            blocks(stream), rate / factor, output_offset, span_hz, vfo_is_carrier=vfo_is_carrier
+        )
 
 
 def main():
@@ -52,9 +100,28 @@ def main():
     parser.add_argument("--frequency", required=True, type=float, help="VFO frequency in Hz")
     parser.add_argument("--span", required=True, type=float, help="Full search width in Hz")
     parser.add_argument("--start", type=int, default=0, help="First sample index")
+    parser.add_argument(
+        "--snapshots",
+        type=int,
+        choices=range(1, 6),
+        default=1,
+        help="Maximum consecutive snapshots to check for narrow FM after a pause",
+    )
+    parser.add_argument(
+        "--vfo-is-carrier",
+        action="store_true",
+        help="Treat the selected frequency as a known suppressed carrier for sideband hints",
+    )
     args = parser.parse_args()
     try:
-        result = analyze_recording(args.metadata, args.frequency, args.span, args.start)
+        result = analyze_recording(
+            args.metadata,
+            args.frequency,
+            args.span,
+            args.start,
+            vfo_is_carrier=args.vfo_is_carrier,
+            snapshots=args.snapshots,
+        )
     except (OSError, KeyError, ValueError, IndexError, TypeError, OverflowError) as exc:
         parser.error(str(exc))
     print(json.dumps(asdict(result), indent=2, allow_nan=False))

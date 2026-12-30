@@ -60,7 +60,7 @@ def test_invalid_declarations_are_rejected(bad):
 
 def test_installed_plugins_only_offer_compatible_families():
     loaded = set(decoder_registry.list_decoders())
-    for mode in ("bpsk", "gfsk", "gmsk", "fsk"):
+    for mode in ("bpsk", "gfsk", "gmsk", "fsk", "lora"):
         assert set(decoder_registry.matching_decoders(mode)) == loaded.intersection({mode})
     assert set(decoder_registry.matching_decoders("fsk", baud_rate=9600, deviation_hz=2400)) == (
         loaded.intersection({"fsk", "gmsk"})

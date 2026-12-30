@@ -1,11 +1,14 @@
 """Known IQ sources for exercising the same analyzer used by the SigMF tool."""
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
+from tools import identifysignal
 from tools.identifysignal import analyze_recording
+from vfos import signalanalysis
 from vfos.signalanalysis import MAX_SAMPLES, analyze_signal
 
 RATE = 96000
@@ -65,6 +68,12 @@ def test_simultaneous_carriers_are_not_frequency_switching():
     assert analyze_signal(pair, RATE, VFO, SPAN).candidate is None
 
 
+@pytest.mark.parametrize("spacing", [-4500, -1100, 600, 2500])
+def test_unequal_carriers_do_not_fake_am(spacing):
+    pair = _source("carrier", 0, VFO) + 0.3 * _source("carrier", 1, VFO + spacing)
+    assert analyze_signal(pair, RATE, VFO, SPAN).candidate is None
+
+
 def test_continuous_frequency_sweep_is_not_binary_fsk():
     fm = _source("carrier") * np.exp(3j * np.sin(2 * np.pi * 500 * TIME))
     result = analyze_signal(fm, RATE, VFO, SPAN)
@@ -101,6 +110,57 @@ def test_snapshot_bounds():
     assert result.status == "no_signal"
 
 
+def _weather_snapshot(seed):
+    carrier = _source("carrier", seed)
+    return (carrier * np.exp(3j * np.sin(2 * np.pi * 500 * TIME))).astype(np.complex64)
+
+
+@pytest.mark.parametrize("barrier", ["gap", "tuning", "end", None])
+def test_wait_for_speech_in_contiguous_recording(tmp_path, monkeypatch, barrier):
+    monkeypatch.setattr(identifysignal, "MAX_SAMPLES", COUNT)
+    path = tmp_path / "weather.sigmf-meta"
+    metadata = {
+        "global": {"core:sample_rate": RATE, "core:datatype": "cf32_le"},
+        "captures": [{"core:sample_start": 0, "core:frequency": CENTRE}],
+    }
+    if barrier == "gap":
+        metadata["annotations"] = [{"core:sample_start": COUNT * 2, "core:label": "gap"}]
+    if barrier == "tuning":
+        metadata["captures"].append(
+            {"core:sample_start": COUNT * 2, "core:frequency": CENTRE + RATE}
+        )
+    path.write_text(json.dumps(metadata))
+    blocks = [_source("carrier"), _weather_snapshot(42), _weather_snapshot(44)]
+    if barrier == "end":
+        blocks[-1] = blocks[-1][:100]
+    np.concatenate(blocks).astype("<c8").tofile(path.with_suffix(".sigmf-data"))
+    first = analyze_recording(path, CENTRE + VFO, SPAN)
+    assert first.candidate == "carrier"
+    assert analyze_recording(path, CENTRE + VFO, SPAN, snapshots=2) == first
+    result = analyze_recording(path, CENTRE + VFO, SPAN, snapshots=5)
+    if barrier:
+        assert result == first
+    else:
+        assert result.candidate == "nfm"
+        assert result.snapshot_index == 2
+        assert result.supporting_snapshots == 2
+        assert result.snr_db == analyze_signal(blocks[-1], RATE, VFO, SPAN).snr_db
+
+
+@pytest.mark.parametrize("interruption", ["noise", "am", "shift"])
+def test_sequence_stops_on_signal_change(interruption):
+    first = _source("carrier")
+    change = (
+        _source("carrier", frequency=VFO + 1800)
+        if interruption == "shift"
+        else _source(interruption)
+    )
+    blocks = [first, _weather_snapshot(32), change, _weather_snapshot(35)]
+    assert signalanalysis.analyze_sequence(blocks, RATE, VFO, SPAN) == analyze_signal(
+        first, RATE, VFO, SPAN
+    )
+
+
 def test_sigmf_stops_at_retunes_and_gaps(tmp_path):
     path = tmp_path / "test.sigmf-meta"
     metadata = {
@@ -123,14 +183,24 @@ def test_sigmf_stops_at_retunes_and_gaps(tmp_path):
 
 
 @pytest.mark.parametrize("mode", ["fsk", "bpsk", "qpsk"])
-def test_digital_hint_is_withheld_as_noise_increases(mode):
+def test_weak_psk_requires_a_clock_and_very_weak_signals_are_withheld(mode):
     source = _source(mode, seed=501, frequency=VFO - 471)
     noise = _source("noise", seed=601)
     good = analyze_signal(source + 2 * noise, RATE, VFO, SPAN)
     weak = analyze_signal(source + 8 * noise, RATE, VFO, SPAN)
     assert good.candidate == mode
     assert weak.status == "detected"
-    assert weak.candidate is None
+    if mode == "fsk":
+        assert weak.candidate is None
+    else:
+        # A consistent timing line now survives this moderate noise level.
+        assert weak.candidate == mode
+        assert weak.baud_rate == pytest.approx(1500, abs=3)
+        assert weak.agreeing_windows == 3
+    weaker = analyze_signal(source + 24 * noise, RATE, VFO, SPAN)
+    assert weaker.status == "detected"
+    assert weaker.candidate is None
+    assert weaker.baud_rate is None
 
 
 def test_unsigned_rtl_samples_and_incomplete_tail(tmp_path):
@@ -189,6 +259,25 @@ def test_two_tone_fm_with_an_ambiguous_middle_range(mode, swing, span):
         assert result.deviation_hz == pytest.approx(swing, rel=0.1)
     else:
         assert result.deviation_hz is None
+
+
+@pytest.mark.parametrize("pilot,expected", [(19000, "wfm"), (18500, None), (20000, None)])
+def test_disturbed_wide_fm_envelope_requires_stereo_pilot(pilot, expected):
+    phase = 2 * np.pi * RTL_TIME
+    audio = 45000 * np.sin(731 * phase) + 6600 * np.cos(pilot * phase)
+    fading = 1 + 0.21 * np.cos(81 * phase)
+    result = analyze_signal(_rtl(fading * _fm(audio)), RTL_RATE, VFO, 220000)
+    assert result.candidate == expected
+
+
+@pytest.mark.parametrize("pilot,expected", [(19000, "wfm"), (18500, None)])
+def test_weak_stereo_requires_pilot_and_withholds_deviation(pilot, expected):
+    phase = 2 * np.pi * RTL_TIME
+    audio = 65000 * np.sin(731 * phase) + 6600 * np.cos(pilot * phase)
+    result = analyze_signal(_rtl(0.23 * _fm(audio)), RTL_RATE, VFO, 220000)
+    assert 10 < result.snr_db < 12
+    assert result.candidate == expected
+    assert result.deviation_hz is None
 
 
 @pytest.mark.parametrize("baud", [1200, 2400, 4800, 9600])
@@ -269,20 +358,131 @@ def test_one_burst_is_not_evidence_of_morse():
     assert analyze_signal(_keyed([3, 6, 3]), RATE, VFO, 4000).candidate not in ("cw", "ook")
 
 
-@pytest.mark.parametrize("pause", ["carrier", "silence", "other"])
+def test_a_brief_rhythm_is_not_a_persistent_digital_clock():
+    energy = 1 + np.cos(2 * np.pi * 1500 * TIME)
+    assert signalanalysis._persistent_clock(energy, RATE, 8000)
+    energy[: COUNT // 4] = 1
+    assert signalanalysis._symbol_clock(energy, RATE, 8000)
+    assert not signalanalysis._persistent_clock(energy, RATE, 8000)
+
+
+@pytest.mark.parametrize("span", [24000, 32000])
+def test_adaptive_narrow_fm_preserves_full_span_measurements(monkeypatch, span):
+    phase = 2 * np.pi * RTL_TIME
+    iq = _rtl(0.12 * _fm(2600 * np.sin(731 * phase) + 850 * np.cos(1321 * phase)))
+    result = analyze_signal(iq, RTL_RATE, VFO, span)
+    assert result.candidate == "nfm"
+    assert result.agreeing_windows == 3
+    assert result.deviation_hz == pytest.approx(3450, rel=0.1)
+    monkeypatch.setattr(signalanalysis, "_adaptive_nfm", lambda *args: None)
+    original = analyze_signal(iq, RTL_RATE, VFO, span)
+    assert original.candidate is None
+    assert result.bandwidth_hz == original.bandwidth_hz
+    assert result.snr_db == original.snr_db
+    assert result.offset_hz == original.offset_hz
+
+
+def test_adaptive_filter_disagreement_withholds_fm(monkeypatch):
+    phase = 2 * np.pi * RTL_TIME
+    iq = _rtl(0.12 * _fm(2600 * np.sin(731 * phase) + 850 * np.cos(1321 * phase)))
+    candidate = signalanalysis._candidate
+    widths = []
+
+    def conflicting(channel, rate, bandwidth, span):
+        widths.append(span)
+        if span < 13000:
+            return signalanalysis._Hint("fsk")
+        return candidate(channel, rate, bandwidth, span)
+
+    monkeypatch.setattr(signalanalysis, "_candidate", conflicting)
+    assert analyze_signal(iq, RTL_RATE, VFO, 24000).candidate is None
+    assert widths[0] == 24000
+    assert widths[1] > 13000 > widths[2]
+
+
+@pytest.mark.parametrize("pause", ["carrier", "silence", "other", "ctcss", "dcs"])
 def test_narrow_fm_needs_two_votes_and_a_carrier_during_a_pause(pause):
     frequency = 2500 * np.sin(2 * np.pi * 750 * RTL_TIME)
     middle = (RTL_TIME > 0.15) & (RTL_TIME < 0.36)
     frequency[middle] = 0
+    if pause == "ctcss":
+        frequency += 375 * np.sin(2 * np.pi * 203.5 * RTL_TIME)
+    if pause == "dcs":
+        code = np.random.default_rng(10).choice([-1, 1], size=23)
+        frequency += 375 * code[(RTL_TIME * 134.4).astype(int) % 23]
     modulation = _fm(frequency)
     if pause == "silence":
         modulation[middle] = 0
     if pause == "other":
         modulation[middle] = 1 + 0.55 * np.cos(2 * np.pi * 1200 * RTL_TIME[middle])
     result = analyze_signal(_rtl(modulation), RTL_RATE, VFO, 16000)
-    if pause == "carrier":
+    if pause in ("carrier", "ctcss", "dcs"):
         assert result.candidate == "nfm"
         assert result.agreeing_windows == 2
         assert result.deviation_hz is None
     else:
         assert result.candidate is None
+
+
+def test_sequence_cannot_recover_across_a_digital_veto(monkeypatch):
+    pause = signalanalysis.SignalAnalysis(
+        "detected", COUNT, 10, offset_hz=0, bandwidth_hz=6000, snr_db=20
+    )
+    fm = replace(pause, candidate="nfm")
+    veto = replace(pause, digital_timing=True)
+    outcomes = iter([pause, fm, veto, fm])
+    monkeypatch.setattr(signalanalysis, "analyze_signal", lambda *args, **kwargs: next(outcomes))
+    assert signalanalysis.analyze_sequence(range(4), RATE, VFO, SPAN) == pause
+    assert next(outcomes) == fm
+
+
+@pytest.mark.parametrize("offset", [-2500000, 2500000])
+def test_high_rate_recording_translates_before_decimation(tmp_path, monkeypatch, offset):
+    rate = 8000000
+    monkeypatch.setattr(identifysignal, "MAX_SAMPLES", COUNT)
+    path = tmp_path / "wide.sigmf-meta"
+    metadata = {
+        "global": {"core:sample_rate": rate, "core:datatype": "cf32_le"},
+        "captures": [{"core:sample_start": 0, "core:frequency": CENTRE}],
+        "annotations": [{"core:sample_start": COUNT * 8, "core:label": "gap"}],
+    }
+    path.write_text(json.dumps(metadata))
+    t = np.arange(COUNT * 8) / rate
+    carrier = np.exp(2j * np.pi * (offset + OFFSET) * t)
+    # A strong station one output sample rate away would alias onto the target.
+    interferer = 3 * np.exp(2j * np.pi * (offset + 1000000) * t)
+    noise = np.random.default_rng(10).normal(0, 0.1, len(t))
+    iq = carrier * (1 + 0.6 * np.cos(2 * np.pi * 1500 * t)) + interferer + noise
+    iq.astype("<c8").tofile(path.with_suffix(".sigmf-data"))
+    result = analyze_recording(path, CENTRE + offset, SPAN)
+    assert result.candidate == "am"
+    assert result.samples == COUNT
+    assert result.offset_hz == pytest.approx(OFFSET, abs=60)
+    with pytest.raises(ValueError, match="fit"):
+        analyze_recording(path, CENTRE + rate / 2, SPAN)
+
+
+def test_short_raw_nfm_needs_longer_observation():
+    audio = 1500 * np.sin(2 * np.pi * 731 * RTL_TIME) + 1000 * np.cos(2 * np.pi * 1321 * RTL_TIME)
+    samples = _rtl(_fm(audio))
+    short = analyze_signal(samples[:196608], RTL_RATE, VFO, 16000)
+    assert short.status == "detected"
+    assert short.candidate is None
+    assert analyze_signal(samples, RTL_RATE, VFO, 16000).candidate == "nfm"
+
+
+@pytest.mark.parametrize("clock", [7600, 8000, 8600])
+def test_sampling_line_above_channel_width_needs_steady_audio(clock):
+    # Interpolation creates a coherent line at the original audio sample
+    # rate. Changing speech levels should prevent it from vetoing FM.
+    rate = 64000
+    t = np.arange(20480) / rate
+    source = np.random.default_rng(33).normal(size=3000)
+    audio = 1200 * np.interp(t * clock, np.arange(len(source)), source)
+    steady = np.exp(2j * np.pi * np.cumsum(audio) / rate)
+    timing = signalanalysis._transition_clock(steady, rate, 7000)
+    assert timing is not None
+    assert timing[0] == pytest.approx(clock, abs=2)
+    varying = audio * (1 + 0.25 * np.sin(2 * np.pi * 9 * t))
+    channel = np.exp(2j * np.pi * np.cumsum(varying) / rate)
+    assert signalanalysis._transition_clock(channel, rate, 7000) is None

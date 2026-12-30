@@ -4,6 +4,8 @@ import re
 from fractions import Fraction
 from typing import Any
 
+BANDWIDTHS = (7800, 10400, 15600, 20800, 31250, 41700, 62500, 125000, 250000, 500000)
+
 LORA_DEFAULTS: dict[str, Any] = {
     "sf": 7,
     "bw": 125000,
