@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple, Type
 
 
@@ -124,6 +125,48 @@ def fsk_bandwidth(config: Any) -> int:
     )
 
 
+@dataclass(frozen=True)
+class SignalProfile:
+    """Optional compatibility hints for measured signals. Ranges are inclusive."""
+
+    mode: str
+    bandwidth_hz: tuple[float, float] | None = None
+    baud_rate: tuple[float, float] | None = None
+    deviation_hz: tuple[float, float] | None = None
+    modulation_index: tuple[float, float] | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.mode, str) or not self.mode.strip():
+            raise ValueError("A signal profile requires a mode")
+        for limits in (self.bandwidth_hz, self.baud_rate, self.deviation_hz, self.modulation_index):
+            if limits is None:
+                continue
+            if (
+                not isinstance(limits, tuple)
+                or len(limits) != 2
+                or any(type(v) not in (float, int) or not isfinite(v) for v in limits)
+                or not 0 <= limits[0] <= limits[1]
+            ):
+                raise ValueError("Expected a finite, nonnegative signal range in ascending order")
+
+    def matches(self, mode, bandwidth_hz, baud_rate, deviation_hz):
+        if self.mode != mode:
+            return False
+        # A missing measurement cannot satisfy a plugin's declared restriction.
+        index = None
+        if mode == "fsk" and baud_rate and baud_rate > 0 and deviation_hz is not None:
+            index = 2 * deviation_hz / baud_rate
+        for limits, value in (
+            (self.bandwidth_hz, bandwidth_hz),
+            (self.baud_rate, baud_rate),
+            (self.deviation_hz, deviation_hz),
+            (self.modulation_index, index),
+        ):
+            if limits is not None and (value is None or not limits[0] <= value <= limits[1]):
+                return False
+        return True
+
+
 @dataclass
 class DecoderCapabilities:
     """Capabilities and requirements for a decoder"""
@@ -150,6 +193,15 @@ class DecoderCapabilities:
     parameters: Tuple[Parameter, ...] = ()
     # The bandwidth in Hz for a resolved configuration, when it depends on one.
     bandwidth_rule: Optional[Callable[[Any], int]] = None
+
+    # Backend only. Profiles never change detection, defaults or form validation.
+    signal_profiles: tuple[SignalProfile, ...] = field(default=(), kw_only=True)
+
+    def __post_init__(self):
+        if not isinstance(self.signal_profiles, tuple) or not all(
+            isinstance(profile, SignalProfile) for profile in self.signal_profiles
+        ):
+            raise ValueError("Expected a tuple of signal profiles")
 
     @property
     def settings(self) -> Set[str]:

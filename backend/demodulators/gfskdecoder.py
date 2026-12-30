@@ -26,7 +26,7 @@
 # This is essentially an alias to the FSK decoder with modulation_subtype="GFSK"
 # for clarity when dealing with GFSK-specific satellites.
 
-from demodulators.decoderspec import DecoderCapabilities, fsk_bandwidth
+from demodulators.decoderspec import DecoderCapabilities, SignalProfile, fsk_bandwidth
 from pipeline.config.packetconfig import PacketConfig
 
 from .fskdecoder import PARAMETERS, DecoderStatus, FSKDecoder, FSKFlowgraph, FSKMessageHandler
@@ -90,6 +90,7 @@ __all__ = [
 # What the decoder registry needs to know about this decoder.
 DECODER = DecoderCapabilities(
     name="gfsk",
+    signal_profiles=(SignalProfile("gfsk"),),
     label="GFSK",
     decoder_class=GFSKDecoder,  # Extends FSKDecoder with modulation_subtype="GFSK"
     needs_raw_iq=True,  # Works on raw IQ samples

@@ -101,6 +101,7 @@ from demodulators.decoderspec import (  # noqa: E402
     PACKET_BAUDRATES,
     DecoderCapabilities,
     Parameter,
+    SignalProfile,
     ValueLabel,
     packet_bandwidth,
 )
@@ -1261,6 +1262,7 @@ PARAMETERS = (
 
 DECODER = DecoderCapabilities(
     name="bpsk",
+    signal_profiles=(SignalProfile("bpsk"),),
     label="BPSK",
     decoder_class=BPSKDecoder,
     needs_raw_iq=True,  # Works on raw IQ samples

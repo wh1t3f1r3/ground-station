@@ -134,6 +134,24 @@ class DecoderRegistry:
         """List all available decoder names"""
         return list(self._decoders.keys())
 
+    def matching_decoders(
+        self,
+        mode: Optional[str],
+        *,
+        bandwidth_hz: Optional[float] = None,
+        baud_rate: Optional[float] = None,
+        deviation_hz: Optional[float] = None,
+    ) -> List[str]:
+        """Return all compatible loaded decoders. Ordering conveys no preference."""
+        return sorted(
+            name
+            for name, caps in self._decoders.items()
+            if any(
+                profile.matches(mode, bandwidth_hz, baud_rate, deviation_hz)
+                for profile in caps.signal_profiles
+            )
+        )
+
     def describe_decoders(self) -> Dict[str, List[Dict[str, Any]]]:
         """What the frontend is told: the loaded decoders, and why the others are missing."""
         return {

@@ -98,6 +98,7 @@ from demodulators.decoderspec import (  # noqa: E402
     PACKET_BAUDRATES,
     DecoderCapabilities,
     Parameter,
+    SignalProfile,
     ValueLabel,
     default_fsk_deviation,
     fsk_bandwidth,
@@ -1372,6 +1373,7 @@ PARAMETERS = (
 
 DECODER = DecoderCapabilities(
     name="fsk",
+    signal_profiles=(SignalProfile("fsk"),),
     label="FSK",
     decoder_class=FSKDecoder,
     needs_raw_iq=True,  # Works on raw IQ samples
