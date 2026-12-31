@@ -119,16 +119,15 @@ def _weather_snapshot(seed):
 def test_wait_for_speech_in_contiguous_recording(tmp_path, monkeypatch, barrier):
     monkeypatch.setattr(identifysignal, "MAX_SAMPLES", COUNT)
     path = tmp_path / "weather.sigmf-meta"
+    captures = [{"core:sample_start": 0, "core:frequency": CENTRE}]
     metadata = {
         "global": {"core:sample_rate": RATE, "core:datatype": "cf32_le"},
-        "captures": [{"core:sample_start": 0, "core:frequency": CENTRE}],
+        "captures": captures,
     }
     if barrier == "gap":
         metadata["annotations"] = [{"core:sample_start": COUNT * 2, "core:label": "gap"}]
     if barrier == "tuning":
-        metadata["captures"].append(
-            {"core:sample_start": COUNT * 2, "core:frequency": CENTRE + RATE}
-        )
+        captures.append({"core:sample_start": COUNT * 2, "core:frequency": CENTRE + RATE})
     path.write_text(json.dumps(metadata))
     blocks = [_source("carrier"), _weather_snapshot(42), _weather_snapshot(44)]
     if barrier == "end":
@@ -217,7 +216,7 @@ def test_unsigned_rtl_samples_and_incomplete_tail(tmp_path):
     assert result.samples == COUNT
     assert result.candidate == "am"
     assert result.offset_hz == pytest.approx(OFFSET, abs=result.resolution_hz)
-    metadata["global"]["core:datatype"] = "unknown"
+    metadata["global"] = {"core:sample_rate": RATE, "core:datatype": "unknown"}
     path.write_text(json.dumps(metadata))
     with pytest.raises(ValueError, match="supported"):
         analyze_recording(path, CENTRE + VFO, SPAN)
@@ -275,6 +274,7 @@ def test_weak_stereo_requires_pilot_and_withholds_deviation(pilot, expected):
     phase = 2 * np.pi * RTL_TIME
     audio = 65000 * np.sin(731 * phase) + 6600 * np.cos(pilot * phase)
     result = analyze_signal(_rtl(0.23 * _fm(audio)), RTL_RATE, VFO, 220000)
+    assert result.snr_db is not None
     assert 10 < result.snr_db < 12
     assert result.candidate == expected
     assert result.deviation_hz is None
@@ -323,6 +323,7 @@ def test_sparse_peaks_do_not_define_a_channel_below_the_noise_floor():
     noise = _source("noise")
     spurs = sum(np.exp(2j * np.pi * f * TIME) for f in (VFO - 5500, VFO + 4300))
     result = analyze_signal(noise + 0.006 * spurs, RATE, VFO, SPAN)
+    assert result.peak_above_noise_db is not None
     assert result.peak_above_noise_db > 6
     assert result.status == "uncertain"
     assert result.bandwidth_hz is None
@@ -430,9 +431,9 @@ def test_sequence_cannot_recover_across_a_digital_veto(monkeypatch):
     )
     fm = replace(pause, candidate="nfm")
     veto = replace(pause, digital_timing=True)
-    outcomes = iter([pause, fm, veto, fm])
+    outcomes = iter([pause, fm, pause, veto, fm])
     monkeypatch.setattr(signalanalysis, "analyze_signal", lambda *args, **kwargs: next(outcomes))
-    assert signalanalysis.analyze_sequence(range(4), RATE, VFO, SPAN) == pause
+    assert signalanalysis.analyze_sequence([np.empty(COUNT)] * 4, RATE, VFO, SPAN) == pause
     assert next(outcomes) == fm
 
 
@@ -486,3 +487,64 @@ def test_sampling_line_above_channel_width_needs_steady_audio(clock):
     varying = audio * (1 + 0.25 * np.sin(2 * np.pi * 9 * t))
     channel = np.exp(2j * np.pi * np.cumsum(varying) / rate)
     assert signalanalysis._transition_clock(channel, rate, 7000) is None
+
+
+def test_sequence_extends_short_unclassified_fm():
+    audio = 1500 * np.sin(2 * np.pi * 731 * RTL_TIME) + 1000 * np.cos(2 * np.pi * 1321 * RTL_TIME)
+    samples = _rtl(_fm(audio))[:393216]
+    blocks = np.split(samples, 2)
+    assert all(analyze_signal(b, RTL_RATE, VFO, SPAN).candidate is None for b in blocks)
+    result = signalanalysis.analyze_sequence(blocks, RTL_RATE, VFO, SPAN)
+    assert result.candidate == "nfm"
+    assert result.samples == len(samples)
+    assert result.supporting_snapshots == 2
+
+
+@pytest.mark.parametrize("barrier", ["second", "joined", "middle"])
+@pytest.mark.parametrize("reason", ["digital_timing", "ambiguous_fm"])
+def test_extension_rejects_conflicting_evidence(monkeypatch, barrier, reason):
+    pause = signalanalysis.SignalAnalysis(
+        "detected", COUNT, 10, offset_hz=0, bandwidth_hz=6000, snr_db=20
+    )
+    veto = replace(
+        pause, digital_timing=reason == "digital_timing", ambiguous_fm=reason == "ambiguous_fm"
+    )
+    before_veto = {"second": 1, "joined": 2, "middle": 3}
+    outcomes = iter([pause] * before_veto[barrier] + [veto])
+    monkeypatch.setattr(signalanalysis, "analyze_signal", lambda *args, **kwargs: next(outcomes))
+    blocks = [np.zeros(COUNT, dtype=np.complex64)] * 3
+    assert signalanalysis.analyze_sequence(blocks, RATE, VFO, SPAN) == pause
+
+
+@pytest.mark.parametrize("pilot,expected", [(0, None), (6600, "wfm")])
+def test_short_wide_fm_needs_stereo_pilot(pilot, expected):
+    phase = 2 * np.pi * RTL_TIME
+    audio = 50000 * np.sin(731 * phase) + pilot * np.cos(19000 * phase)
+    iq = _rtl(_fm(audio))[:131072]
+    assert analyze_signal(iq, RTL_RATE, VFO, 220000).candidate == expected
+
+
+@pytest.mark.parametrize("hits,expected", [(1, "nfm"), (2, None)])
+def test_long_fm_needs_repeated_steady_evidence(monkeypatch, hits, expected):
+    audio = 2500 * np.sin(2 * np.pi * 731 * np.arange(MAX_SAMPLES) / RTL_RATE)
+    iq = np.exp(2j * np.pi * np.cumsum(audio + VFO) / RTL_RATE).astype(np.complex64)
+    votes = iter([True] * hits)
+    monkeypatch.setattr(
+        signalanalysis, "_steady_keying", lambda *args, **kwargs: next(votes, False)
+    )
+    assert analyze_signal(iq, RTL_RATE, VFO, 16000).candidate == expected
+
+
+@pytest.mark.parametrize("tone,expected", [(134.4, "nfm"), (1200, None)])
+def test_middle_fsk_can_only_pass_as_a_subaudible_pause(monkeypatch, tone, expected):
+    pause = signalanalysis.SignalAnalysis(
+        "detected", COUNT, 10, offset_hz=0, bandwidth_hz=1400, snr_db=20
+    )
+    middle = replace(pause, candidate="fsk")
+    speech = replace(pause, candidate="nfm", bandwidth_hz=6000)
+    outcomes = iter([pause, pause, pause, middle, speech, speech])
+    monkeypatch.setattr(signalanalysis, "analyze_signal", lambda *args, **kwargs: next(outcomes))
+    t = np.arange(COUNT) / RATE
+    phase = np.cumsum(VFO + 400 * np.sin(2 * np.pi * tone * t)) * (2 * np.pi / RATE)
+    iq = np.exp(1j * phase).astype(np.complex64)
+    assert signalanalysis.analyze_sequence([iq] * 4, RATE, VFO, SPAN).candidate == expected

@@ -1,7 +1,21 @@
 """Evidence for modulation subtypes within an isolated complex channel."""
 
+from functools import lru_cache
+
 import numpy as np
 from scipy.special import erf
+
+
+@lru_cache(maxsize=8)
+def _bell_basis(rate):
+    """Reuse the same tone projections across overlapping packet checks."""
+    n = int(rate / 1200)
+    t = np.arange(n) / rate
+    basis = []
+    for hz in (1200, 2200):
+        wave = np.exp(2j * np.pi * hz * t)
+        basis.append(np.linalg.qr(np.stack([wave.real, wave.imag], axis=1))[0])
+    return tuple(basis)
 
 
 def bell202(audio, rate) -> bool | None:
@@ -14,11 +28,7 @@ def bell202(audio, rate) -> bool | None:
     if n < 8 or count < 40:
         return False
     count = min(256, count)
-    t = np.arange(n) / rate
-    basis = []
-    for hz in (1200, 2200):
-        wave = np.exp(2j * np.pi * hz * t)
-        basis.append(np.linalg.qr(np.stack([wave.real, wave.imag], axis=1))[0])
+    basis = _bell_basis(rate)
     samples = audio - np.mean(audio)
     scores = []
     sequences = []
@@ -134,12 +144,17 @@ def shaped_fsk(channel, rate, clock, deviation):
         return None
     index = 2 * deviation / clock
     if 0.43 <= index <= 0.54:
+        # The quartile estimate can be biased by unbalanced repeated data.
+        # Check the tones against half-index spacing before claiming GMSK.
+        timing = _symbol_grid(inst * (index / 0.5), period)
+        if timing and _repeated_tone_scale(*timing) is not None:
+            return "gfsk"
         return "gmsk"
     return "gfsk"
 
 
-def _transition_fit(frequency, period):
-    """Recover a transition profile from a proposed clock, including slow edges."""
+def _symbol_grid(frequency, period):
+    """Recover symbol centres and signs for a proposed clock."""
     # Smooth discriminator noise before estimating symbol timing. Keep
     # this window short compared with a Gaussian transition.
     length = max(1, round(period * 0.2))
@@ -158,6 +173,17 @@ def _transition_fit(frequency, period):
     # Centre on the valley between symbols, since long marks have flat tops.
     phase = (strength.argmin() + 12) % 24
     signs = np.sign(sampled[:, phase])
+    return signs, positions[:, phase], frequency, period
+
+
+def _transition_fit(frequency, period):
+    """Recover a transition profile from a proposed clock, including slow edges."""
+    timing = _symbol_grid(frequency, period)
+    if timing is None:
+        return None
+    signs, centres, frequency, period = timing
+    count = len(signs)
+    grid = np.arange(len(frequency))
     changes = np.flatnonzero(np.diff(signs))
     if not 0.22 < len(changes) / count < 0.78:
         return None
@@ -171,7 +197,7 @@ def _transition_fit(frequency, period):
     if len(edges) < 8:
         return None
     axis = np.linspace(-1, 1, 49)
-    locations = positions[edges, phase, None] + period * (0.5 + axis)
+    locations = centres[edges, None] + period * (0.5 + axis)
     traces = np.interp(locations, grid, frequency) * signs[edges + 1, None]
     profile = np.median(traces, axis=0)
     if np.mean(np.abs(traces - profile)) > 0.36:
@@ -187,7 +213,12 @@ def _transition_fit(frequency, period):
     # the *other* symbols, including short runs affected by both neighbours.
     sigma = widths[best]
     offsets = np.array([-0.25, 0.0, 0.25])
-    observed = np.interp(positions[1:-1, phase, None] + period * offsets, grid, frequency)
+    observed = np.interp(centres[1:-1, None] + period * offsets, grid, frequency)
+    # Repeating data can put coherent lines at 1.5 times the clock.
+    # Sharp transitions should fall at symbol boundaries. A substantial
+    # fraction crossing inside the middle half contradicts this grid.
+    if sigma < 0.2 and np.sum(observed[:, 0] * observed[:, 2] < -0.1) > 0.18 * len(changes):
+        return None
     left = 0.5 * (1 - erf((0.5 + offsets) / (np.sqrt(2) * sigma)))
     right = left[::-1]
     expected = (
@@ -195,7 +226,38 @@ def _transition_fit(frequency, period):
     )
     if np.mean(abs(observed - expected)) > 0.23:
         return None
-    return float(sigma)
+    return float(sigma), _repeated_tone_scale(*timing)
+
+
+def _repeated_tone_scale(signs, centres, frequency, period):
+    """Cross-check line-derived deviation when a repeating pattern creates spectral lines."""
+    # Require at least three cycles with nearly identical symbol decisions.
+    count = len(signs)
+    lags = np.arange(2, count // 3 + 1)
+    matches = np.correlate(signs, signs, "full")[count - 1 + lags]
+    if not np.any(matches > 0.9 * (count - lags)):
+        return None
+
+    # Prefer the middle of three matching symbols to avoid rounded edges.
+    # Some payloads only have pairs for one polarity. In that case use
+    # pair midpoints for both levels so their separation cancels DC bias.
+    grid = np.arange(len(frequency))
+    pairs = signs[:-1] == signs[1:]
+    flat = pairs[:-1] & pairs[1:]
+    levels = np.interp(centres[1:-1], grid, frequency)
+    high = levels[flat & (signs[1:-1] > 0)]
+    low = levels[flat & (signs[1:-1] < 0)]
+    if min(len(high), len(low)) < 12:
+        levels = np.interp(centres[:-1] + period / 2, grid, frequency)
+        high = levels[pairs & (signs[:-1] > 0)]
+        low = levels[pairs & (signs[:-1] < 0)]
+    if min(len(high), len(low)) < 12:
+        return None
+    scale = (high.mean() - low.mean()) / 2
+    error = np.sqrt(high.var() / len(high) + low.var() / len(low)) / 2
+    if abs(scale - 1) > max(0.05, 3 * error):
+        return float(scale)
+    return None
 
 
 def _remove_linear_drift(channel, rate, bandwidth):
@@ -283,13 +345,16 @@ def coherent_fsk(channel, rate, bandwidth, span):
         lag = max(1, round(rate * 0.35 / spacing))
         phase = np.angle(filtered[lag:] * filtered[:-lag].conj())
         normalized = (phase * rate / (2 * np.pi * lag) - centre) / deviation
-        width = _transition_fit(normalized, period)
-        if width is None:
+        fit = _transition_fit(normalized, period)
+        if fit is None:
             continue
+        width, scale = fit
         mode = "fsk"
         if (span >= 3.9 * clock and width > 0.16) or (span >= 2.9 * clock and width > 0.22):
-            mode = "gmsk" if index == 0.5 else "gfsk"
-        return mode, float(clock), float(deviation)
+            mode = "gmsk" if index == 0.5 and scale is None else "gfsk"
+        if scale is not None:
+            deviation *= scale
+        return mode, float(clock), float(deviation), width
     return None
 
 

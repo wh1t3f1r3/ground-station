@@ -27,9 +27,26 @@ snapshots are considered. A successful retry reports measurements from
 the confirming snapshot, its zero-based `snapshot_index` and a
 `supporting_snapshots` count of two. This does not relabel earlier silence.
 Live callers can pass consecutive blocks from one tuning to `analyze_sequence`.
+If the first detection has no candidate, the analyzer can join two equal
+contiguous blocks of up to 524,288 samples each and repeat the analysis.
+Both blocks and the combined observation must pass the signal, tuning and
+timing checks. A successful extension reports NFM with the combined sample
+count, `snapshot_index` zero and `supporting_snapshots` two. These blocks
+form one observation. If the join is still inconclusive, the analyzer
+checks a block centered on the boundary for contradictory evidence before
+accepting later voice votes. DCS during a pause can itself resemble FSK.
+A narrow FSK result on that middle block allows retries only if its width
+is below 2.5 kHz, at most 10% wider than the first block, and over 85%
+of the modulation power below 3 kHz lies below 300 Hz. This does not
+identify a DCS code or count as voice. A burst can still be missed if the first block
+or the join already qualifies as NFM. A clear carrier still needs two later confirmations.
+Do not feed overlapping blocks or blocks separated by a gap. The SigMF
+reader already requests full-size blocks, so it uses the ordinary retry.
 For narrow channels, filter and decimate high-rate live IQ to about 1 MS/s
 first. The analyzer uses at most 1,048,576 samples per block and withholds
-NFM on blocks shorter than 240 ms. This can also suppress genuine voice.
+NFM on blocks shorter than 240 ms. On these short captures, WFM requires
+a 19 kHz pilot in all three windows or across the filtered capture.
+A short mono FM transmission can remain unidentified.
 
 ## Reading a result
 
@@ -60,19 +77,97 @@ NFM on blocks shorter than 240 ms. This can also suppress genuine voice.
 The analyzer checks three separated windows, extending the observation time
 for narrow signals before filtering and decimating. It withholds a parameter
 when the windows disagree, even when they agree on the modulation family.
+At low input rates a short spectrum segment may not cover enough speech.
+When decimation is unavailable, the analyzer checks the original windows
+first. This preserves PSK carrier lines that Doppler drift can smear in
+longer observations. If a vote is missing, indicates possible timing or
+suggests NFM, it can use up to four times as many samples for each vote,
+retaining three disjoint windows. The spectrum resolution and measured
+SNR stay unchanged.
 
 - For FSK, BPSK and QPSK, `baud_rate` estimates symbols per second from the
   periodic timing of transitions. QPSK carries two bits per symbol. A repeating
   pattern can make a harmonic look like the clock. Short or unchanging data
-  may provide no usable timing line.
+  may provide no usable timing line. For BPSK and QPSK, if clocks differ
+  by factors of two or three, the lower rate must also have a strong timing
+  line in every window that reported a harmonic. Otherwise baud stays unset.
+  Even unanimous estimates can select a second or third harmonic. The
+  analyzer compares complex samples one apparent symbol apart. All three
+  windows must show a strong transition line at the same lower rate.
+  Conversely, paired idle symbols can hide the faster data clock. Restoring
+  twice the rate requires phase changes on both odd and even boundaries
+  in each window and runs of four consecutive transitions in at least
+  two windows. Two unrelated rates can produce changes on both parities
+  without sustained changes a single fast symbol apart. The analyzer
+  also checks the initial QPSK clock for a complete absence of adjacent
+  changes when it can resolve the edges in all three windows.
+  With shaped pulses, the analyzer also checks the spread
+  of amplitudes at estimated symbol centers in 48-symbol blocks. Repeated
+  switches between a clear eye and large scatter can indicate changing
+  rates. Fades and gaps can also change the scatter. When checking
+  an established clock, the analyzer looks for a second power line that
+  takes over in 40-symbol blocks in at least two observation windows.
+  A rate change confined to one window or involving rectangular pulses
+  can still produce a single rate for a mixed capture. Analyze each
+  uninterrupted transmission separately when checking such a result.
+  Concentrated spectral lines and a poorly defined eye can also mean
+  that the estimated timing is
+  a harmonic of a repeating idle word. The analyzer then withholds the
+  apparent BPSK label or the QPSK rate. A strong competing clock
+  within the occupied main lobe can also invalidate a slower rate.
+  Paired symbols with occasional unpaired data can look like a slower
+  clock. The analyzer compares lines at the reported and doubled rates
+  with energy near the first spectral null and sidelobe of a rectangular
+  pulse. Conflicting evidence can withhold the rate while preserving
+  the mode. Receiver filtering can change this comparison.
+  When the symbol centers are clear, repeated quarter
+  turns can distinguish QPSK from BPSK. The fourth power of differential
+  π/4 modulation can produce a pair of strong spectral lines spaced one
+  symbol rate apart. This evidence vetoes an ordinary PSK recommendation.
+  Weak timing or pulse shaping can hide that distinction.
+  If envelope timing is weak or appears much too fast, a separate check
+  looks for recurring changes in the complex samples. It checks both
+  odd and even symbol boundaries throughout each voting window. A source
+  that transmits every symbol twice can be indistinguishable from one
+  transmitting at half the rate. Treat the measured clock as a hypothesis
+  until framing or a decoder confirms the actual symbol rate.
 - For binary FSK, `deviation_hz` is half the measured spacing of the two
-  frequency states. Pulse shaping can reduce the apparent spacing.
+  frequency states. Pulse shaping can reduce the apparent spacing. Low
+  frequency hum with a second and possibly a third harmonic can mimic
+  two states. Rejecting that pattern can also hide repeating FSK words
+  such as `100` and `110`.
+  When the occupied width is more than twice the estimated baud
+  rate, the analyzer checks for short states and transitions that
+  repeatedly miss the proposed symbol boundaries. It
+  can recover a faster clock from repeated runs of consistent length.
+  An ambiguous set of short runs leaves the settings unset. Longer
+  runs can establish the tone spacing even if the clock is uncertain. A pattern
+  like `1100` alone cannot distinguish paired bits from a slower `10`.
+  In continuous serial traffic with fractional stop bits, a harmonic
+  of the character rate can be mistaken for a slightly slower symbol
+  rate. The analyzer corrects this only when all three windows support
+  the faster rate. It checks single-symbol durations, improved alignment
+  with whole symbols, and evidence of fractional runs. It does not
+  determine the character format or the number of stop bits.
 - For FM, `deviation_hz` is half the range between the 0.5th and 99.5th
   percentiles of instantaneous frequency. This describes the sampled audio.
-  Quiet programme material can make a wideband station appear narrow.
+  For three direct NFM votes and an estimated SNR of at least 15 dB, the
+  analyzer measures the filtered snapshot including gaps between votes.
+  A local envelope check excludes dropouts and beating carriers while
+  retaining loud passages. At least half of the phase measurements must
+  survive. A 3.3 kHz audio filter reduces noise bias on narrow signals.
+  On a steady narrow signal with no dropouts, if one tone at or below
+  300 Hz accounts for over 90% of the filtered audio power, the analyzer
+  estimates peak deviation from that tone's power to reduce noise bias.
+  Drift and noise can still inflate small swings. Speech recovery and
+  pauses do not supply a deviation. Quiet audio can make a wideband station appear narrow.
   The analyzer leaves intermediate widths unclassified. Stereo capability
   and maximum transmitter deviation require separate evidence.
-- For conventional AM, the carrier is tracked over short intervals. Variation
+- For conventional AM, the carrier is tracked over short intervals. A
+  local 10 ms average is removed to suppress slow propagation fades.
+  Below 250 Hz occupied width the average extends to 20 ms. From 40 Hz
+  up to but excluding 100 Hz, it extends to 40 ms to preserve slow
+  modulation. Narrower signals retain the 20 ms fade check. Variation
   must be stronger along the carrier phase than perpendicular to it. A pair
   of unequal carriers can produce a similar envelope but fails this test.
 
@@ -110,15 +205,42 @@ in speech. There is no exclusion for any particular station frequency.
 The check compares phase across eight blocks. A strong line on a steady
 signal can veto FM in a single window, even if the other two contain
 speech. For weaker evidence or sustained musical notes, the clock must
-repeat within 0.1% or half a frequency bin, whichever is larger. The search
-extends down to one quarter of the occupied bandwidth for widths from
-1.2 to 3.5 kHz. For possible NFM, a separate check looks for a 4800 Hz clock
+repeat within 0.1% or half a frequency bin, whichever is larger.
+For a steady signal with several strong harmonics, noise can change
+which peak is strongest between windows. Among the three peaks tested
+in each search band, the analyzer prefers a peak within half a bin
+of a previous clock if it passes the same strength and phase checks.
+This check does not establish the data rate or protocol.
+
+A repeating three-symbol pattern at 2400 or 4800 baud can become a
+single tone after pulse shaping. When all three windows show only the
+same peak near 800 or 1600 Hz, the analyzer withholds NFM without
+claiming a digital clock. The tolerance of at most 10 Hz applies to
+the FFT bin center. A nearby audio tone can fall in that bin. Other
+symbol rates can still resemble genuine tones.
+
+The analyzer also checks windows of at least 75 ms for steady frequency
+changes with low kurtosis, no dominant tone and energy spread across
+20–250 Hz. This helps distinguish shaped data from clipped, high-pass
+filtered audio. For narrow data, it averages level changes over longer
+intervals. Strong correlation at speech pitch periods can distinguish
+clipped audio from random symbols. One such window can veto NFM below 800 ms of observation.
+Longer captures require two voting windows or one intervening window
+with a stricter correlation limit. Repeating data can have pitch-like
+correlation and still be mistaken for voiced audio. In ambiguous cases,
+`ambiguous_fm` prevents a later speech block from overriding the
+uncertainty. This can also withhold NFM on sustained music.
+
+For widths from 1.2 to 3.5 kHz, the search extends down to one quarter
+of the occupied bandwidth. For possible NFM, a separate check looks for a 4800 Hz clock
 in overlapping 80 ms blocks, advancing by 20 ms. It compares power and
 kurtosis at eight phases across each symbol. Consistent timing in both
 halves of a block can veto voice even when the rest is speech. This can
-also catch a harmonic of 2400 baud audio FSK. Bursts shorter than one
-block, other rates and data between observation windows can still be
-missed. Variation in audio level helps distinguish a periodic component
+also catch a harmonic of 2400 baud audio FSK. If the three voting
+windows leave gaps, additional overlapping windows check for burst timing
+and steady data-like modulation. They can withhold NFM but cannot add voice votes. Bursts shorter
+than one block, other rates and signals outside the burst detector's
+3.5 to 16 kHz occupied bandwidth range can still be missed. Variation in audio level helps distinguish a periodic component
 in speech from a data clock. These tests cannot identify a specific
 digital protocol. A result with `digital_timing` set withholds the mode
 and stops retries. It is not a baud estimate or a decoder recommendation.
@@ -130,24 +252,50 @@ periodicity in 32 ms blocks, normalizing each lag by the energy of the
 overlapping samples. Below 15 dB all three windows must contain
 repeated pitch evidence. At 15 dB or higher at least two must contain pitch
 evidence, with changes in both period and level across the snapshot.
-A dropout or a competing mode at the selected or tested narrower widths
+Slow fades can pass the speech check if the 10 ms average envelope stays
+above 20% of the window mean and its normalized fluctuations stay below
+12% standard deviation. A dropout or a competing mode at the selected or tested narrower widths
 blocks this recovery. A speech-based hint omits deviation. No speech is
 transcribed or retained by the detector.
 
 ## Waveform checks and limits
 
+- For a possible keyed carrier, the detector first measures amplitude
+  every 2 ms. If that fails, it combines four successive complex estimates
+  with phase correction. This 8 ms average still advances by 2 ms. Marks
+  and spaces must each last at least 16 ms on this second pass.
+  Both passes compare power over shorter intervals during apparent
+  marks and spaces. A second FSK tone can vanish from the coherent
+  average while remaining visible in the wider power measurement.
+  If the detector cannot identify keying, persistent amplitude changes
+  across an 8 ms interval can still rule out a steady carrier. A deep
+  fade can have the same effect.
 - Binary FSK uses a median transition profile from aligned rising and falling
   edges. A GFSK hint requires a fit to a Gaussian-shaped step. A GMSK hint
   also requires a modulation index close to 0.5. Narrow filters can round
   edges. Use a span of at least four times the symbol rate when possible.
   For continuous phase signals at index 0.5 or 1, the analyzer also checks
-  paired lines in squared IQ and compensates for common linear drift. It
+  paired lines in squared IQ and compensates for common linear drift.
+  With a span of at least four symbol rates, two GFSK votes can resolve
+  a borderline third FSK vote if all three fitted transition widths are
+  at least 0.15 symbol periods and differ by at most 0.05 periods.
+  A power ripple at the symbol clock suggests receiver filtering after
+  modulation. The analyzer then keeps the generic FSK hint, rate and
+  deviation. A filter that leaves no measurable ripple can still mimic
+  Gaussian shaping. The analyzer
   uses the inferred symbols to predict short runs as a check against audio
-  tones. Other modulation indices use the general frequency detector.
+  tones. Repeating data can produce the same line spacing as GMSK at a
+  different frequency deviation. When the symbol pattern repeats at
+  least three times, the analyzer checks the separation of the settled
+  tones against the inferred deviation. A reliable mismatch rules out
+  GMSK. Short runs or noisy symbols can leave too little evidence to
+  make this check. Other modulation indices use the general frequency detector.
   Ambiguous subtypes fall back to the FSK family. See the
   [GMSK pulse and modulation index equations](https://www.mathworks.com/help/comm/ref/comm.gmskmodulator-system-object.html).
 - OQPSK recognition checks the phase steps and alternating axes of staggered
-  transitions. Its reported symbol rate is half the edge clock. Filtered
+  transitions. That independent check can confirm a weaker clock when the
+  staggered transitions produce shallow envelope dips. Its reported symbol
+  rate is half the edge clock. Filtered
   PSK also uses cyclic timing evidence in power or complex squared samples.
   The clock check excludes excess noise outside the estimated occupied
   band. If the strongest timing line implies too narrow a spectrum for
@@ -165,8 +313,9 @@ transcribed or retained by the detector.
   at the same spreading factor. The search covers SF7 through SF12 with
   the decoder’s ten nominal bandwidths from 7.8 to 500 kHz. Choose a span
   of at least one and less than two times the expected bandwidth. Include
-  the preamble. The
-  detector reports the nominal chirp bandwidth and uses the exact physical
+  the preamble. If five or more strong peaks fail to form a run, the
+  detector retries half a symbol later to reduce boundary effects. It
+  reports the nominal chirp bandwidth and uses the exact physical
   chip rate for symbol timing. It leaves occupied bandwidth, offset and SNR
   unset. Inverted preambles and payload
   alone are outside this search. See [Knight on dechirping and the LoRa
@@ -176,6 +325,62 @@ transcribed or retained by the detector.
   `sideband_hint` describes which side contains voice-band energy. A nearby
   unrelated signal can give the same result. Never use the energy centroid
   as a suppressed carrier estimate. See [ARRL on SSB tuning](https://www.arrl.org/files/file/General%2520Class%2520License%2520Manual/About-SSB-Silver-QST.pdf).
+
+## Weak-signal measurements
+
+The table gives the lowest tested input SNR with at least 29 correct
+labels out of 32 at that point and at every higher point tested for
+that waveform. This is an empirical screening criterion. It does not
+guarantee 90% accuracy on new signals. Misses include withheld labels.
+
+The local test added complex white Gaussian noise to the same IQ at
+each step. Each row used 32 seeds with carrier offsets within 150 Hz.
+Input SNR compares waveform power with noise integrated over the fixed
+reference width below. The analyzer estimates its own occupied width,
+so its reported SNR can differ substantially, especially for carriers.
+Use these measurements for comparisons within each row. The detector
+does not use this table as a set of cutoffs.
+
+| Waveform | Reference width | Input SNR | Correct at that point |
+| --- | ---: | ---: | ---: |
+| Steady carrier | 500 Hz | 3 dB | 32/32 |
+| Morse timing, fixed pattern | 500 Hz | 6 dB | 32/32 |
+| Equal OOK pulses | 500 Hz | 12 dB | 32/32 |
+| AM tone, 60% modulation | 6 kHz | 12 dB | 32/32 |
+| NFM speech | 12.5 kHz | 15 dB | 30/32 |
+| WFM tone with pilot | 200 kHz | 12 dB | 32/32 |
+| BPSK | 4.8 kHz | 9 dB | 32/32 |
+| QPSK | 4.8 kHz | 12 dB | 32/32 |
+| Offset QPSK | 4.8 kHz | 21 dB | 32/32 |
+| Binary FSK | 4.8 kHz | 18 dB | 32/32 |
+| MSK identified as generic FSK | 4.8 kHz | 21 dB | 32/32 |
+| Gaussian FSK | 4.8 kHz | 18 dB | 32/32 |
+| GMSK | 4.8 kHz | 21 dB | 32/32 |
+| Bell 202 over FM | 12.5 kHz | 18 dB | 32/32 |
+| LoRa SF9 preamble | 125 kHz | −6 dB | 32/32 |
+
+PSK used rectangular pulses. PSK and direct FSK used 2400 baud,
+Bell 202 used 1200 baud and the LoRa test used active preamble power.
+Speech used seven synthesized voices. All 32 noise-only controls
+returned no mode. At 3 dB, none of the fixed Morse patterns received a
+CW label. In a separate test with random letters, speeds of
+12–45 words per minute and either zero or 12% timing jitter, only 21
+of 40 cases at 9 dB and 20 of 40 at 30 dB received a CW label. A short
+excerpt may lack enough complete marks or spaces to establish Morse.
+
+The table scores labels only. For matching labels the local benchmark
+reports missing settings separately. It checks estimated baud within 2%,
+deviation within 25% of the clean waveform's percentile swing, and exact
+LoRa spreading factor and chirp bandwidth. At 18 dB all 32 rectangular
+QPSK labels were correct and all 32 baud estimates were within 2%. Leave missing
+values unset. In a separate control with root-raised-cosine shaping
+(roll-off 0.35 or 0.5), all 40 offset QPSK samples at 4800 baud were
+recognized at 12 dB. Pulse shape can substantially change the result.
+
+Receive-only RSP1A checks added noise to 12 one-second weather-radio samples at
+162.400 MHz. The analyzer labeled 9 original samples, 7 at 15 dB and
+3 at 12 dB as NFM. Speech pauses, filtering and interference limit
+how well a synthetic threshold predicts live reception.
 
 ## Reproducing the synthetic trial
 
@@ -470,14 +675,58 @@ width required steadier audio. One fresh snapshot still showed a strong
 fresh misses remained unclassified. The fresh run provides no evidence
 of a general improvement in weather reception.
 
+### Weather radio observation length
+
+For 162.400 MHz at a +150 kHz VFO offset and a 24 kHz span, the two
+observation lengths below use identical start points at 512 kS/s.
+Each receiver supplied four independent streams of six 1.024 s blocks.
+The first five starts in each stream have a full second block available.
+Successive long observations overlap, so these counts are descriptive.
+
+| Receiver | 1.024 s | 2.048 s | Gained | Lost |
+| --- | ---: | ---: | ---: | ---: |
+| HackRF One | 15/20 | 20/20 | 5 | 0 |
+| RSP1A | 17/20 | 18/20 | 2 | 1 |
+
+Both receivers left all 40 paired nearby comparisons per receiver
+unclassified. They captured different portions of the broadcast.
+A longer observation can include speech after a pause, but can also
+move a voting window into silence. The results do not establish a
+receiver ranking.
+
+For a retry comparison, restrict starting points to those with three
+consecutive 1.024 s blocks. The HackRF data above gave 12/16 with one
+block, 16/16 with a single 2.048 s observation and 15/16 with up to
+three blocks using the existing retry logic. A separate RSP1A run at
++100, -100 and +150 kHz gave 14/18, 17/18 and 17/18 respectively.
+The two longer strategies missed different starts. One first block
+had a timing veto that stopped retries even though the longer observation
+assigned NFM. Keep that veto when using the retry path.
+
+At this rate the three voting windows each cover 448 ms of a 2.048 s
+snapshot. A synthetic 120 ms Gaussian FSK burst centered at 0.6 or
+1.4 seconds previously fell entirely between them and allowed an NFM
+label. The timing-only windows caught both bursts.
+
 ## Extending recognition and decoder matching
 
 The signal analyzer owns the measurements and recognition rules. It can
 identify modes even with no compatible decoder installed. A new waveform
 requires a detector with positive and negative IQ tests. For example,
 `vfos/keying.py` looks at the full snapshot for distinct on/off states.
-Repeated pulses suggest OOK. CW additionally requires short and long marks,
-intra-character gaps and longer gaps consistent with Morse timing. This
+Repeated pulses suggest OOK. A second tone that grows stronger during
+the spaces can indicate unequal-power FSK, so the analyzer withholds the
+on/off label. A rising receiver gain can also raise the level of a nearby
+carrier during spaces. The test compensates for a rise in the noise floor.
+The analyzer refines the mark frequency before testing the adjacent bin
+without a taper. It allows longer symbol intervals for OOK candidates
+than for Morse candidates to protect Morse with a weak key-up tone.
+Very weak secondary tones and residual carriers can still be ambiguous.
+CW requires short and long marks, intra-character gaps and longer gaps
+consistent with Morse timing. For weak marks with a continuous phase
+reference, the analyzer can integrate along the carrier phase. It checks
+that the spaces resemble noise and the transitions are abrupt. A previous
+failure of the power test still rules out this recovery. This
 cannot establish message content. Other pulse trains can mimic that timing,
 and short captures may miss it. There is no Morse demodulator or text decoder
 in this change.

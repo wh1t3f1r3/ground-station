@@ -8,7 +8,7 @@ from scipy.signal import resample_poly
 from demodulators.loraconfig import BANDWIDTHS, lora_bandwidth
 
 
-def _preamble(samples, size):
+def _preamble(samples, size, *, retry=True):
     # At one sample per chip an aligned or cyclically shifted chirp
     # collapses to a tone. The search need not begin on a symbol boundary.
     count = len(samples) // size
@@ -26,6 +26,11 @@ def _preamble(samples, size):
     pairs = strong[1:] & strong[:-1] & (np.abs(delta) <= 1)
     ends = np.flatnonzero(np.convolve(pairs.astype(int), np.ones(4), "valid") == 4) + 4
     if not len(ends):
+        # A chirp split across symbols can produce two competing peaks.
+        # Only retry when enough strong chirps exist, preserving all the
+        # sync and direction checks on the shifted observations.
+        if retry and np.count_nonzero(strong) >= 5:
+            return _preamble(samples[size // 2 :], size, retry=False)
         return False
 
     # After the sync symbols expect two downchirps. Half-symbol offsets
